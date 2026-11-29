@@ -168,7 +168,15 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(self.p.prefetch("anything about the homelab network"), "")
         self.assertLess(time.time() - start, 3.0)  # bounded by recall_budget_seconds
 
+    def _use(self, **cfg):
+        (self.home / "graphiti.json").write_text(json.dumps({"url": self.fake.url, "use_env_proxy": False,
+                                                             "shared_groups": ["main"], **cfg}))
+        self.p.shutdown()
+        self.p = plugin.GraphitiMemoryProvider()
+        self.p.initialize("sess-1", hermes_home=str(self.home), platform="cli", agent_context="primary")
+
     def test_session_end_writes_one_transcript_episode(self):
+        self._use(capture="session_end")
         msgs = [{"role": "system", "content": "sys"},
                 {"role": "user", "content": "deploy graphiti"},
                 {"role": "assistant", "content": "done on atlas"},
@@ -185,6 +193,7 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue(ep["episode_body"].startswith("user: deploy graphiti"))
 
     def test_short_sessions_and_subagents_are_not_captured(self):
+        self._use(capture="session_end")
         self.p.on_session_end([{"role": "user", "content": "hi there"}, {"role": "assistant", "content": "hello"}])
         sub = plugin.GraphitiMemoryProvider()
         sub.initialize("sess-2", hermes_home=str(self.home), agent_context="subagent")
@@ -220,6 +229,170 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(data["capture"], "off")
         self.assertNotIn("token", data)  # secrets go to .env, never the json
         self.assertEqual(data["url"], self.fake.url)
+
+
+def tool_turn(user, command, output, reply, call_id="c1"):
+    return [{"role": "user", "content": user},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": call_id, "type": "function", "function": {"name": "terminal",
+                                                                "arguments": json.dumps({"command": command})}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": output},
+            {"role": "assistant", "content": reply}]
+
+
+class FactCaptureTests(unittest.TestCase):
+    """Default capture: verified facts distilled from each turn, written as they're found."""
+
+    def setUp(self):
+        self.fake = FakeGraphiti()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "profiles" / "devops"
+        self.home.mkdir(parents=True)
+        (self.home / "graphiti.json").write_text(json.dumps({"url": self.fake.url, "use_env_proxy": False,
+                                                             "shared_groups": ["main"]}))
+        self.p = plugin.GraphitiMemoryProvider()
+        self.p.initialize("sess-1", hermes_home=str(self.home), platform="tui", agent_context="primary")
+        self.seen: list[tuple[str, str, int]] = []
+        self.answers: list = []
+
+        def fake_extract(digest, known, limit):
+            self.seen.append((digest, known, limit))
+            answer = self.answers.pop(0) if self.answers else []
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        self.p._extractor = fake_extract
+
+    def tearDown(self):
+        self.p.shutdown()
+        self.fake.close()
+        self.tmp.cleanup()
+
+    def test_default_mode_is_facts(self):
+        self.assertEqual(plugin.DEFAULTS["capture"], "facts")
+        self.assertEqual(self.p._cfg["capture"], "facts")
+
+    def test_each_turn_sends_only_new_messages_and_writes_facts(self):
+        history = tool_turn("which port does loki use?", "docker ps", "loki 0.0.0.0:3100->3100/tcp",
+                            "Loki listens on 3100.")
+        self.answers = [["Loki on host atlas listens on port 3100."], ["Grafana on host atlas is version 12.3."]]
+        self.p.sync_turn(history[0]["content"], history[-1]["content"], session_id="sess-1", messages=history)
+        history += tool_turn("and grafana's version?", "grafana-server -v", "Version 12.3.0", "Grafana 12.3.",
+                             call_id="c2")
+        self.p.sync_turn("and grafana's version?", "Grafana 12.3.", session_id="sess-1", messages=history)
+        self.assertTrue(wait_for(lambda: len(self.fake.episodes) == 2))
+        self.assertEqual(len(self.seen), 2)
+        self.assertIn("loki", self.seen[0][0])
+        self.assertNotIn("loki", self.seen[1][0])           # turn 2 never re-sends turn 1
+        self.assertIn("TOOL RESULT: Version 12.3.0", self.seen[1][0])
+        ep = self.fake.episodes[0]
+        self.assertEqual((ep["group_id"], ep["source"]), ("devops", "text"))
+        self.assertEqual(ep["episode_body"], "Loki on host atlas listens on port 3100.")
+        self.assertIn("verified facts (tui) session sess-1", ep["source_description"])
+
+    def test_resumed_session_starts_at_last_user_message(self):
+        old = [{"role": "user", "content": f"old question {i}"} for i in range(30)]
+        msgs = old + tool_turn("check the backup job", "systemctl status backup", "active (exited)", "It ran.")
+        self.answers = [["The backup service on teca completed its last run."]]
+        self.p.sync_turn("check the backup job", "It ran.", session_id="multi-day", messages=msgs)
+        self.assertTrue(wait_for(lambda: len(self.fake.episodes) == 1))
+        self.assertNotIn("old question", self.seen[0][0])
+        self.assertTrue(self.seen[0][0].startswith("USER: check the backup job"))
+
+    def test_next_user_message_already_appended_is_left_for_next_turn(self):
+        t1 = tool_turn("disk usage on atlas?", "df -h", "/ 41%", "41% used.")
+        t2 = tool_turn("and on teca?", "ssh teca df -h", "/ 77%", "77% used.", call_id="c2")
+        self.p.sync_turn(t1[0]["content"], "41% used.", session_id="s", messages=t1 + t2[:1])  # raced
+        self.p.sync_turn(t2[0]["content"], "77% used.", session_id="s", messages=t1 + t2)
+        self.assertTrue(wait_for(lambda: len(self.seen) == 2))
+        self.assertNotIn("and on teca?", self.seen[0][0])
+        self.assertTrue(self.seen[1][0].startswith("USER: and on teca?"))
+
+    def test_compressed_transcript_resets_the_mark(self):
+        long = tool_turn("q1 about the nas", "df -h", "x" * 200, "fine") * 3
+        self.p.sync_turn("q1 about the nas", "fine", session_id="s", messages=long)
+        short = tool_turn("q2 about the nas disks", "zpool status", "ONLINE", "healthy")
+        self.p.sync_turn("q2 about the nas disks", "healthy", session_id="s", messages=short)
+        self.assertTrue(wait_for(lambda: len(self.seen) == 2))
+        self.assertIn("zpool status", self.seen[1][0])
+
+    def test_trivial_turn_without_tools_costs_nothing(self):
+        msgs = [{"role": "user", "content": "thanks!"}, {"role": "assistant", "content": "You're welcome, anytime."}]
+        self.p.sync_turn("thanks!", "You're welcome, anytime.", session_id="s", messages=msgs)
+        # a short "go ahead" that made the agent run tools is still worth a look
+        self.p.sync_turn("ok", "Deployed.", session_id="s",
+                         messages=msgs + tool_turn("ok", "docker compose up -d", "Started grafana", "Deployed."))
+        self.assertTrue(wait_for(lambda: len(self.seen) == 1))
+        time.sleep(0.2)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_no_facts_no_episode_and_secrets_dropped(self):
+        self.answers = [[], ["The NAS admin password: hunter2hunter2 is in the vault.",
+                             "Proxmox host teca runs PVE 9.1."]]
+        turn = tool_turn("look at the nas", "cat config", "nothing", "Nothing new.")
+        self.p.sync_turn("look at the nas", "Nothing new.", session_id="a", messages=turn)
+        turn = tool_turn("what version is teca on?", "pveversion", "pve-manager/9.1", "9.1")
+        self.p.sync_turn("what version is teca on?", "9.1", session_id="b", messages=turn)
+        self.assertTrue(wait_for(lambda: len(self.fake.episodes) == 1))
+        time.sleep(0.2)
+        self.assertEqual(self.fake.episodes[0]["episode_body"], "Proxmox host teca runs PVE 9.1.")
+
+    def test_known_facts_from_recall_are_passed(self):
+        self.fake.tool("add_memory", {"name": "a", "episode_body": "Grafana runs on host atlas",
+                                      "group_id": "main"})
+        self.p.prefetch("where does grafana run these days?")
+        turn = tool_turn("where does grafana run these days?", "docker ps", "grafana up", "On atlas.")
+        self.p.sync_turn(turn[0]["content"], "On atlas.", session_id="s", messages=turn)
+        self.assertTrue(wait_for(lambda: len(self.seen) == 1))
+        self.assertIn("Grafana runs on host atlas", self.seen[0][1])
+
+    def test_extractor_failure_is_contained(self):
+        self.answers = [RuntimeError("aux model down")]
+        turn = tool_turn("restart loki please", "docker restart loki", "loki", "Restarted.")
+        self.p.sync_turn(turn[0]["content"], "Restarted.", session_id="s", messages=turn)
+        self.assertTrue(wait_for(lambda: len(self.seen) == 1))
+        time.sleep(0.2)
+        self.assertEqual(self.fake.episodes, [])
+
+    def test_session_end_and_compress_write_nothing_in_facts_mode(self):
+        msgs = [{"role": "user", "content": f"question number {i}"} for i in range(5)]
+        self.p.on_session_end(msgs)
+        self.p.on_pre_compress(msgs)
+        time.sleep(0.3)
+        self.assertEqual(self.fake.episodes, [])
+
+    def test_subagents_do_not_extract(self):
+        sub = plugin.GraphitiMemoryProvider()
+        sub.initialize("sub", hermes_home=str(self.home), agent_context="subagent")
+        sub._extractor = self.p._extractor
+        sub.sync_turn("run the audit", "done", session_id="sub",
+                      messages=tool_turn("run the audit", "ls", "a b c", "done"))
+        time.sleep(0.3)
+        self.assertEqual(self.seen, [])
+
+
+class FactHelperTests(unittest.TestCase):
+    def test_parse_facts(self):
+        self.assertEqual(plugin.parse_facts('```json\n{"facts": ["Loki listens on port 3100."]}\n```', 5),
+                         ["Loki listens on port 3100."])
+        self.assertEqual(plugin.parse_facts("no json here", 5), [])
+        self.assertEqual(plugin.parse_facts('{"facts": []}', 5), [])
+        many = json.dumps({"facts": [f"Host number {i} runs Debian 13." for i in range(9)]})
+        self.assertEqual(len(plugin.parse_facts(many, 3)), 3)
+        leaky = json.dumps({"facts": ["The key is sk-abcdefghijklmnopqrstuvwx for OpenAI.", "short",
+                                      "Gitea runs on host atlas port 3000."]})
+        self.assertEqual(plugin.parse_facts(leaky, 5), ["Gitea runs on host atlas port 3000."])
+
+    def test_turn_digest_trims_tool_output_and_long_turns(self):
+        turn = tool_turn("q", "cat big.log", "y" * 5000, "done")
+        text, tools = plugin.turn_digest(turn, 100000, 100)
+        self.assertEqual(tools, 1)
+        self.assertIn("TOOL CALL terminal", text)
+        self.assertIn("y" * 100 + " [...]", text)
+        self.assertNotIn("y" * 101, text)
+        text, _ = plugin.turn_digest(turn * 20, 2000, 1500)
+        self.assertLessEqual(len(text), 2100)
+        self.assertIn("middle of the turn omitted", text)
 
 
 class DefaultIsolationTests(unittest.TestCase):
@@ -269,10 +442,19 @@ class HermesMemoryManagerTests(unittest.TestCase):
                 self.assertTrue({"graphiti_search", "graphiti_remember"} <= names)
                 out = json.loads(mgr.handle_tool_call("graphiti_remember", {"content": "Loki listens on 3100"}))
                 self.assertTrue(out.get("ok"), out)
-                mgr.on_session_end([{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"},
-                                    {"role": "user", "content": "u2"}])
+                mgr.providers[-1]._extractor = lambda digest, known, limit: ["Loki runs on host atlas, port 3100."]
+                msgs = [{"role": "user", "content": "where does loki run?"},
+                        {"role": "assistant", "content": "", "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+                        {"role": "tool", "tool_call_id": "c1", "content": "loki  atlas  0.0.0.0:3100"},
+                        {"role": "assistant", "content": "Loki runs on atlas, port 3100."}]
+                mgr.sync_all(msgs[0]["content"], msgs[-1]["content"], session_id="t-1", messages=msgs)
+                mgr.on_session_end(msgs)  # facts mode: no transcript episode
+                self.assertTrue(wait_for(lambda: len(fake.episodes) == 2), fake.episodes)
                 mgr.shutdown_all()
-                self.assertTrue(wait_for(lambda: len(fake.episodes) == 2))
+                time.sleep(0.3)
+                self.assertEqual(sorted(e["episode_body"] for e in fake.episodes),
+                                 ["Loki listens on 3100", "Loki runs on host atlas, port 3100."])
             finally:
                 fake.close()
                 if old_home is None:
