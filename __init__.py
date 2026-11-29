@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import re
 import threading
 from datetime import datetime, timezone
@@ -231,7 +232,8 @@ class GraphitiMemoryProvider(MemoryProvider):
         self._saved: set[str] = set()              # digests of episodes already written this process
         self._writers: list[threading.Thread] = []
         self._marks: dict[str, int] = {}           # session id -> messages already sent to the extractor
-        self._extract_lock = threading.Lock()      # one extraction at a time, in turn order
+        self._facts_q: "queue.Queue[Optional[tuple]]" = queue.Queue()  # turns waiting for extraction, FIFO
+        self._facts_worker: Optional[threading.Thread] = None
         self._extractor = llm_extract
 
     # -- identity / availability ---------------------------------------------------
@@ -331,28 +333,37 @@ class GraphitiMemoryProvider(MemoryProvider):
         return RecallStatus("Graphiti", self._last_count) if self._last_count else None
 
     # -- writes --------------------------------------------------------------------
-    def _write(self, *, name: str, body: str, group: str, source: str, description: str) -> None:
-        """Queue one episode in the background; identical content is written once per process."""
+    def _claim(self, group: str, body: str) -> Optional[str]:
+        """Digest of a not-yet-written episode (None = empty or already written by this process)."""
         if not self._client or not body.strip():
-            return
+            return None
         digest = hashlib.sha256(f"{group}\n{body}".encode()).hexdigest()
         with self._lock:
             if digest in self._saved:
-                return
+                return None
             self._saved.add(digest)
-            self._writers = [t for t in self._writers if t.is_alive()]
+        return digest
 
-        def job() -> None:
-            try:
-                self._client.add_memory(name=name, body=body, group_id=group, source=source,
-                                        source_description=description)
-            except MCPError as e:
-                with self._lock:
-                    self._saved.discard(digest)  # allow a retry on the next trigger
-                logger.warning("graphiti: add_memory failed (%s): %s", name, e)
+    def _send(self, digest: str, *, name: str, body: str, group: str, source: str, description: str) -> None:
+        try:
+            self._client.add_memory(name=name, body=body, group_id=group, source=source,
+                                    source_description=description)
+        except MCPError as e:
+            with self._lock:
+                self._saved.discard(digest)  # allow a retry on the next trigger
+            logger.warning("graphiti: add_memory failed (%s): %s", name, e)
 
-        t = spawn_context_thread(job, name="graphiti-write")
-        self._writers.append(t)
+    def _write(self, *, name: str, body: str, group: str, source: str, description: str) -> None:
+        """Queue one episode in the background; identical content is written once per process."""
+        digest = self._claim(group, body)
+        if digest is None:
+            return
+        t = spawn_context_thread(self._send, name="graphiti-write", args=(digest,),
+                                 kwargs=dict(name=name, body=body, group=group, source=source,
+                                             description=description))
+        with self._lock:
+            self._writers = [w for w in self._writers if w.is_alive()]
+            self._writers.append(t)
         t.start()
 
     def _stamp(self) -> str:
@@ -394,26 +405,37 @@ class GraphitiMemoryProvider(MemoryProvider):
             return  # nothing a fact could come from: no extraction call
         with self._lock:
             known = next(iter(self._recall.values()), "")
-        limit = max(1, int(self._cfg["facts_max_per_turn"]))
-        platform = self._platform or "unknown"
-
-        def job() -> None:
-            with self._extract_lock:
-                try:
-                    facts = self._extractor(digest, known, limit)
-                except Exception as e:  # extraction is best-effort; the turn already happened
-                    logger.warning("graphiti: fact extraction failed: %s", e)
-                    return
-            facts = [f for f in facts if not SECRET_RE.search(f)][:limit]
-            if facts:
-                self._write(name=f"facts {self._stamp()}", body="\n".join(facts), group=self._group,
-                            source="text", description=f"hermes verified facts ({platform}) session {sid}")
-
-        t = spawn_context_thread(job, name="graphiti-extract")
+        self._facts_q.put((digest, known, max(1, int(self._cfg["facts_max_per_turn"])), sid,
+                           self._platform or "unknown"))
         with self._lock:
-            self._writers = [w for w in self._writers if w.is_alive()]
-            self._writers.append(t)
-        t.start()
+            if not (self._facts_worker and self._facts_worker.is_alive()):
+                self._facts_worker = spawn_context_thread(self._facts_loop, name="graphiti-extract")
+                self._facts_worker.start()
+
+    def _facts_loop(self) -> None:
+        """One worker per provider: turns are extracted and written in the order they happened."""
+        while True:
+            try:
+                item = self._facts_q.get(timeout=60)
+            except queue.Empty:
+                with self._lock:  # idle: exit; the next turn starts a new worker
+                    if self._facts_q.empty():
+                        self._facts_worker = None
+                        return
+                continue
+            if item is None:
+                return
+            digest, known, limit, sid, platform = item
+            try:
+                facts = [f for f in self._extractor(digest, known, limit) if not SECRET_RE.search(f)][:limit]
+            except Exception as e:  # extraction is best-effort; the turn already happened
+                logger.warning("graphiti: fact extraction failed: %s", e)
+                continue
+            body = "\n".join(facts)
+            key = self._claim(self._group, body)
+            if key:
+                self._send(key, name=f"facts {self._stamp()}", body=body, group=self._group, source="text",
+                           description=f"hermes verified facts ({platform}) session {sid}")
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
                   messages: Optional[list[dict[str, Any]]] = None) -> None:
@@ -456,9 +478,12 @@ class GraphitiMemoryProvider(MemoryProvider):
                     description=f"mirrored from Hermes built-in {kind} ({self._group})")
 
     def shutdown(self) -> None:
-        for _ in range(2):  # extraction threads queue writes: drain both generations
-            for t in list(self._writers):
-                t.join(timeout=30.0 if t.name == "graphiti-extract" else 10.0)
+        worker = self._facts_worker
+        if worker and worker.is_alive():
+            self._facts_q.put(None)  # finish the queued turns, then stop
+            worker.join(timeout=60.0)
+        for t in list(self._writers):
+            t.join(timeout=10.0)  # let queued episodes reach the server
 
     # -- tools -----------------------------------------------------------------------
     def get_tool_schemas(self) -> list[dict[str, Any]]:
