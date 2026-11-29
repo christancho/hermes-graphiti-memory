@@ -45,7 +45,7 @@ class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
 class GraphitiMCPClient:
     def __init__(self, url: str, *, token: str = "", timeout: float = 30.0,
                  use_env_proxy: bool = True, client_name: str = "hermes-graphiti-memory",
-                 client_version: str = "0.1.2"):
+                 client_version: str = "0.2.0"):
         self.url = url.rstrip("/")  # Graphiti answers /mcp; /mcp/ 307-redirects to plain http
         self.token = token
         self.timeout = timeout
